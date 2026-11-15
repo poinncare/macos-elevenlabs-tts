@@ -146,7 +146,9 @@ static NSString *RequestError(NSURLResponse *response, NSError *error) {
 @property (nonatomic, strong) NSStatusItem *status;
 @property (nonatomic, strong) NSWindow *voiceWindow;
 @property (nonatomic, strong) NSComboBox *voicePicker;
-@property (nonatomic, strong) NSButton *refreshButton;
+@property (nonatomic, strong) NSTextField *voiceStatus;
+@property (nonatomic, copy) NSString *voiceProblem;
+@property (nonatomic, strong) NSTimer *voiceRefreshTimer;
 @property (nonatomic, strong) NSButton *stopButton;
 @property (nonatomic, strong) NSTextField *shortcutHint;
 @property (nonatomic, strong) NSButton *shortcutButton;
@@ -217,9 +219,11 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
         [self registerSelectionShortcut];
     }
     [self loadVoicesShowingErrors:NO];
+    self.voiceRefreshTimer = [NSTimer scheduledTimerWithTimeInterval:60 target:self selector:@selector(refreshVoices:) userInfo:nil repeats:YES];
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
+    [self.voiceRefreshTimer invalidate];
     if (self.shortcutMonitor) [NSEvent removeMonitor:self.shortcutMonitor];
     if (self.selectionHotKey) UnregisterEventHotKey(self.selectionHotKey);
     if (self.hotKeyHandler) RemoveEventHandler(self.hotKeyHandler);
@@ -251,7 +255,7 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
 - (void)showVoiceWindow:(id)sender {
     if (!self.voiceWindow) {
         NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;
-        self.voiceWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 490, 180)
+        self.voiceWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 490, 205)
                                                       styleMask:style backing:NSBackingStoreBuffered defer:NO];
         self.voiceWindow.title = @"TTS — выбор голоса";
         self.voiceWindow.releasedWhenClosed = NO;
@@ -279,14 +283,15 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
         NSStackView *shortcutRow = [NSStackView stackViewWithViews:@[shortcutLabel, self.shortcutButton]];
         shortcutRow.alignment = NSLayoutAttributeFirstBaseline;
 
-        self.refreshButton = [NSButton buttonWithTitle:@"Обновить список" target:self action:@selector(refreshVoices:)];
         NSButton *clipboard = [NSButton buttonWithTitle:@"Озвучить из буфера" target:self action:@selector(speakClipboard:)];
         self.stopButton = [NSButton buttonWithTitle:@"Остановить" target:self action:@selector(stop:)];
-        NSStackView *buttons = [NSStackView stackViewWithViews:@[self.refreshButton, clipboard, self.stopButton]];
+        NSStackView *buttons = [NSStackView stackViewWithViews:@[clipboard, self.stopButton]];
 
+        self.voiceStatus = [NSTextField wrappingLabelWithString:@""];
+        self.voiceStatus.textColor = NSColor.secondaryLabelColor;
         self.shortcutHint = [NSTextField wrappingLabelWithString:@""];
         self.shortcutHint.textColor = NSColor.secondaryLabelColor;
-        NSStackView *content = [NSStackView stackViewWithViews:@[voiceRow, shortcutRow, buttons, self.shortcutHint]];
+        NSStackView *content = [NSStackView stackViewWithViews:@[voiceRow, self.voiceStatus, shortcutRow, buttons, self.shortcutHint]];
         content.orientation = NSUserInterfaceLayoutOrientationVertical;
         content.alignment = NSLayoutAttributeLeading;
         content.spacing = 12;
@@ -301,6 +306,7 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
             [self.shortcutHint.widthAnchor constraintEqualToAnchor:content.widthAnchor]
         ]];
     }
+    [self loadVoicesShowingErrors:NO];
     [self updateVoicePicker];
     [self updateStatus];
     [self updateShortcutHint];
@@ -410,9 +416,8 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
         [self.voicePicker addItemWithObjectValue:name];
         if ([voice[@"voice_id"] isEqual:selected]) [self.voicePicker selectItemAtIndex:(NSInteger)index];
     }
-    self.voicePicker.enabled = !self.loadingVoices && self.voices.count > 0;
-    self.refreshButton.enabled = !self.loadingVoices;
-    self.refreshButton.title = self.loadingVoices ? @"Загружаю голоса…" : @"Обновить список";
+    self.voicePicker.enabled = self.voices.count > 0;
+    self.voiceStatus.stringValue = self.loadingVoices ? @"Обновляю голоса…" : (self.voiceProblem ?: @"");
 }
 
 - (void)selectVoiceFromPicker:(NSComboBox *)picker {
@@ -453,6 +458,7 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
 }
 
 - (void)menuNeedsUpdate:(NSMenu *)menu {
+    [self loadVoicesShowingErrors:NO];
     [menu removeAllItems];
     [menu addItem:[self item:@"Открыть окно TTS…" action:@selector(showVoiceWindow:) enabled:YES]];
     if (!AXIsProcessTrusted()) {
@@ -471,8 +477,6 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
     }
     voiceItem.submenu = voiceMenu;
     [menu addItem:voiceItem];
-    NSString *refresh = self.loadingVoices ? @"Загружаю голоса…" : @"Обновить список голосов";
-    [menu addItem:[self item:refresh action:@selector(refreshVoices:) enabled:!self.loadingVoices]];
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItem:[self item:@"Выйти из TTS" action:@selector(quit:) enabled:YES]];
 }
@@ -490,7 +494,7 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
 }
 
 - (void)refreshVoices:(id)sender {
-    [self loadVoicesShowingErrors:YES];
+    [self loadVoicesShowingErrors:NO];
 }
 
 - (void)loadVoicesShowingErrors:(BOOL)showErrors {
@@ -502,8 +506,8 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!key.length) {
                 self.loadingVoices = NO;
+                self.voiceProblem = @"Не удалось прочитать ключ ElevenLabs из Связки ключей. Повторю автоматически.";
                 [self updateVoicePicker];
-                if (showErrors) [self showError:@"Не удалось прочитать ключ ElevenLabs из Связки ключей."];
                 return;
             }
             self.key = key;
@@ -524,8 +528,8 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
         dispatch_async(dispatch_get_main_queue(), ^{
             if (![entries isKindOfClass:NSArray.class]) {
                 self.loadingVoices = NO;
+                self.voiceProblem = [NSString stringWithFormat:@"%@ Повторю автоматически.", problem ?: @"Не удалось загрузить голоса ElevenLabs."];
                 [self updateVoicePicker];
-                if (showErrors) [self showError:problem ?: @"Не удалось загрузить голоса ElevenLabs."];
                 return;
             }
             for (id entry in entries) {
@@ -541,10 +545,11 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
                 return;
             }
             self.loadingVoices = NO;
-            if (voices.count) {
-                self.voices = [voices sortedArrayUsingDescriptors:@[
+            self.voiceProblem = voices.count ? nil : @"В аккаунте нет доступных голосов.";
+            self.voices = [voices sortedArrayUsingDescriptors:@[
                     [NSSortDescriptor sortDescriptorWithKey:@"name" ascending:YES selector:@selector(localizedStandardCompare:)]
                 ]];
+            if (voices.count) {
                 if (![[self.voices valueForKey:@"voice_id"] containsObject:self.selectedVoice]) {
                     [NSUserDefaults.standardUserDefaults setObject:self.voices.firstObject[@"voice_id"] forKey:VoicePreference];
                 }
@@ -679,7 +684,7 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
     if (!text.length) { [self showError:emptyMessage]; return; }
     if (text.length > 10000) { [self showError:@"Выдели фрагмент до 10 000 символов."]; return; }
     if (!self.key.length) {
-        [self showError:self.loadingVoices ? @"Подожди, пока загрузятся голоса." : @"Ключ недоступен. Открой TTS.app и нажми «Обновить список»."];
+        [self showError:self.loadingVoices ? @"Подожди, пока загрузятся голоса." : @"Ключ недоступен. Проверь ключ ElevenLabs в Связке ключей."];
         return;
     }
 
