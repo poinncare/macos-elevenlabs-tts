@@ -120,7 +120,8 @@ static NSString *ReadKey(void) {
     NSTask *task = [NSTask new];
     NSPipe *output = [NSPipe pipe];
     task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/security"];
-    task.arguments = @[@"find-generic-password", @"-s", @"just-aloud-api-key", @"-w"];
+    task.arguments = @[@"find-generic-password", @"-s", @"just-aloud-api-key",
+                       @"-a", NSUserName(), @"-w"];
     task.standardOutput = output;
     task.standardError = [NSFileHandle fileHandleWithNullDevice];
     if (![task launchAndReturnError:NULL]) return nil;
@@ -131,15 +132,25 @@ static NSString *ReadKey(void) {
     return [key stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
 
-static NSString *RequestError(NSURLResponse *response, NSError *error) {
+static NSString *RequestError(NSURLResponse *response, NSError *error, NSData *data) {
     if (error) return error.localizedDescription;
     if (![response isKindOfClass:NSHTTPURLResponse.class]) return @"Пустой ответ ElevenLabs.";
     NSInteger status = ((NSHTTPURLResponse *)response).statusCode;
     if (status >= 200 && status < 300) return nil;
-    if (status == 401) return @"ElevenLabs отклонил запрос. Проверь ключ и его права.";
-    if (status == 403) return @"У ключа нет доступа к этому голосу или операции.";
+    id payload = data.length ? [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingFragmentsAllowed error:NULL] : nil;
+    NSDictionary *body = [payload isKindOfClass:NSDictionary.class] ? payload : nil;
+    id rawDetail = body[@"detail"];
+    NSDictionary *detail = [rawDetail isKindOfClass:NSDictionary.class] ? rawDetail : body;
+    NSString *serverMessage = [detail[@"message"] isKindOfClass:NSString.class] ? detail[@"message"] : nil;
+    serverMessage = [[serverMessage componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]
+                     componentsJoinedByString:@" "];
+    if (serverMessage.length > 240) serverMessage = [[serverMessage substringToIndex:240] stringByAppendingString:@"…"];
+    NSString *suffix = serverMessage.length ? [NSString stringWithFormat:@" %@", serverMessage] : @"";
+    if (status == 401) return [NSString stringWithFormat:@"ElevenLabs не принял API-ключ (HTTP 401). Проверь запись just-aloud-api-key в Связке ключей.%@", suffix];
+    if (status == 403) return [NSString stringWithFormat:@"ElevenLabs запретил этот запрос (HTTP 403). Проверь права ключа и ограничение по IP.%@", suffix];
+    if (status == 402) return [NSString stringWithFormat:@"В аккаунте ElevenLabs закончились доступные кредиты (HTTP 402).%@", suffix];
     if (status == 429) return @"ElevenLabs ограничил запросы. Проверь остаток кредитов и попробуй позже.";
-    return [NSString stringWithFormat:@"ElevenLabs вернул ошибку HTTP %ld.", (long)status];
+    return [NSString stringWithFormat:@"ElevenLabs вернул ошибку HTTP %ld.%@", (long)status, suffix];
 }
 
 @interface TTSApp : NSObject <NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, AVAudioPlayerDelegate, NSURLSessionTaskDelegate>
@@ -166,6 +177,7 @@ static NSString *RequestError(NSURLResponse *response, NSError *error) {
 @property UInt32 shortcutKeyCode;
 @property UInt32 shortcutModifiers;
 - (void)readFrontmostSelection;
+- (void)speak:(NSString *)input emptyMessage:(NSString *)emptyMessage retryingWithFreshKey:(BOOL)retried;
 @end
 
 static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, void *context) {
@@ -505,6 +517,7 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
         NSString *key = ReadKey();
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!key.length) {
+                self.key = nil;
                 self.loadingVoices = NO;
                 self.voiceProblem = @"Не удалось прочитать ключ ElevenLabs из Связки ключей. Повторю автоматически.";
                 [self updateVoicePicker];
@@ -522,7 +535,7 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
     if (token) [query addObject:[NSURLQueryItem queryItemWithName:@"next_page_token" value:token]];
     NSURLRequest *request = [self requestForPath:@"/v2/voices" query:query];
     [[self.session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        NSString *problem = RequestError(response, error);
+        NSString *problem = RequestError(response, error, data);
         id page = data && !problem ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
         NSArray *entries = [page isKindOfClass:NSDictionary.class] ? page[@"voices"] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -680,6 +693,10 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
 }
 
 - (void)speak:(NSString *)input emptyMessage:(NSString *)emptyMessage {
+    [self speak:input emptyMessage:emptyMessage retryingWithFreshKey:NO];
+}
+
+- (void)speak:(NSString *)input emptyMessage:(NSString *)emptyMessage retryingWithFreshKey:(BOOL)retried {
     NSString *text = [input stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!text.length) { [self showError:emptyMessage]; return; }
     if (text.length > 10000) { [self showError:@"Выдели фрагмент до 10 000 символов."]; return; }
@@ -697,6 +714,7 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
     [self stop:nil];
     NSUInteger generation = self.generation;
     NSMutableURLRequest *request = [self requestForPath:[@"/v1/text-to-speech/" stringByAppendingString:voice] query:nil];
+    NSString *requestKey = [self.key copy];
     request.HTTPMethod = @"POST";
     [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     [request setValue:@"audio/mpeg" forHTTPHeaderField:@"Accept"];
@@ -705,12 +723,28 @@ static OSStatus HandleSelectionHotKey(EventHandlerCallRef next, EventRef event, 
     } options:0 error:NULL];
 
     self.speech = [self.session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        NSString *problem = RequestError(response, error);
+        NSString *problem = RequestError(response, error, data);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (generation != self.generation) return;
             self.speech = nil;
             if (problem) {
                 [self updateStatus];
+                if (!retried && [response isKindOfClass:NSHTTPURLResponse.class] &&
+                    ((NSHTTPURLResponse *)response).statusCode == 401) {
+                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                        NSString *freshKey = ReadKey();
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if (generation != self.generation) return;
+                            if (freshKey.length && ![freshKey isEqualToString:requestKey]) {
+                                self.key = freshKey;
+                                [self speak:text emptyMessage:emptyMessage retryingWithFreshKey:YES];
+                                return;
+                            }
+                            [self showError:problem];
+                        });
+                    });
+                    return;
+                }
                 [self showError:problem];
                 return;
             }
